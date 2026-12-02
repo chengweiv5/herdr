@@ -85,6 +85,8 @@ Herdr 把内置扩展写入:
 
 如果设置了 `PI_CODING_AGENT_DIR`,Herdr 会改为写入 `$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts`。如果 Pi agent 目录已经存在,Herdr 会创建 extensions 目录。卸载只删除那个扩展文件。
 
+Pi 集成版本 `10` 会在选择、确认、输入、编辑器或交互式自定义界面等待用户时上报 `blocked`，包括 Plan mode 问卷和计划就绪后的操作菜单。回答、取消或关闭交互后会恢复运行或空闲状态；多个交互重叠时，所有等待结束前保持阻塞。没有显式 `blocked` 元数据的被动悬浮预览不会请求关注。这会复用 Herdr 的需要关注通知和声音设置，仅启用 Plan mode 不会触发通知。升级后请重新安装集成，再在空闲的 Pi 会话中运行 `/reload`（或重启 Pi）以加载。
+
 ## OMP
 
 安装 OMP 集成:

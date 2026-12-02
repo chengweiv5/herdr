@@ -331,12 +331,15 @@ test("Pi ignores RPC sessions even when UI APIs are available", async () => {
   const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
   install(pi);
 
+  const custom = () => Promise.resolve(undefined);
   const context = {
     ...piContext(() => true),
     hasUI: true,
     mode: "rpc",
+    ui: { custom },
   };
   await handlers.get("session_start")?.({ reason: "startup" }, context);
+  expect(context.ui.custom).toBe(custom);
   handlers.get("agent_start")?.({}, context);
   handlers.get("agent_settled")?.({}, context);
   await Bun.sleep(25);
@@ -368,6 +371,178 @@ test("Pi settlement preserves explicit blocked-state precedence", async () => {
   eventHandlers.get("herdr:blocked")?.({ active: false }, context);
   await waitFor(() => requestStates(requests).length === 4);
   expect(requestStates(requests)).toEqual(["idle", "working", "blocked", "idle"]);
+});
+
+for (const method of ["select", "confirm", "input", "editor", "custom"] as const) {
+  for (const outcome of ["answer", "cancel", "error"] as const) {
+    test(`Pi ${method} wait reports blocked and restores working after ${outcome}`, async () => {
+      const requests = await startRecordingServer(`pi-ui-${method}-${outcome}`);
+      const { handlers, pi } = createExtensionHarness();
+      const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+      install(pi);
+      const pending = Promise.withResolvers<unknown>();
+      const args = method === "custom"
+        ? [() => {}, { blocked: { kind: "question", message: "Answer Plan mode questions" } }]
+        : ["Approve plan\nDetails", ["Yes", "No"]];
+      const calls: unknown[][] = [];
+      const ui = {
+        [method](...received: unknown[]) {
+          expect(this).toBe(ui);
+          calls.push(received);
+          return pending.promise;
+        },
+      };
+      const context = { ...piContext(() => false), ui };
+      await handlers.get("session_start")?.({ reason: "startup" }, context);
+      await waitFor(() => requestStates(requests).length === 1);
+      const result = ui[method](...args);
+      // Observe rejection immediately, before the pending UI is dismissed.
+      const checked = result.then(
+        (value) => ({ value }),
+        (error) => ({ error }),
+      );
+      await waitFor(() => requestStates(requests).length === 2);
+      expect(requestStates(requests)).toEqual(["working", "blocked"]);
+      const last = requests.at(-1);
+      expect(isRecord(last) && isRecord(last.params) ? last.params.message : undefined)
+        .toBe(method === "custom" ? "Answer Plan mode questions" : "Approve plan");
+      expect(calls).toEqual([args]);
+      if (outcome === "error") {
+        pending.reject(new Error("dismiss failed"));
+      } else {
+        pending.resolve(outcome === "cancel" ? undefined : "approved");
+      }
+      const settled = await checked;
+      if (outcome === "error") {
+        expect(settled.error?.message).toBe("dismiss failed");
+      } else {
+        expect(settled.value).toBe(outcome === "cancel" ? undefined : "approved");
+      }
+      await waitFor(() => requestStates(requests).length === 3);
+      expect(requestStates(requests)).toEqual(["working", "blocked", "working"]);
+    });
+  }
+}
+
+test("Pi passive overlay does not block or hide an inline ready-plan interaction", async () => {
+  const requests = await startRecordingServer("pi-ui-overlay");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+  const overlay = Promise.withResolvers<unknown>();
+  const menu = Promise.withResolvers<unknown>();
+  const context = {
+    ...piContext(() => true),
+    ui: { custom: (_factory: unknown, options?: { overlay?: boolean }) =>
+      options?.overlay ? overlay.promise : menu.promise },
+  };
+  await handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  const preview = context.ui.custom(() => {}, { overlay: true });
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle"]);
+  const readyMenu = context.ui.custom(() => {});
+  await waitFor(() => requestStates(requests).length === 2);
+  expect(requestStates(requests)).toEqual(["idle", "blocked"]);
+  menu.resolve(undefined);
+  await readyMenu;
+  await waitFor(() => requestStates(requests).length === 3);
+  expect(requestStates(requests)).toEqual(["idle", "blocked", "idle"]);
+  overlay.resolve(undefined);
+  await preview;
+});
+
+test("Pi overlapping UI waits and explicit blockers retain independent ownership", async () => {
+  const requests = await startRecordingServer("pi-ui-overlap");
+  const { handlers, eventHandlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+  const first = Promise.withResolvers<unknown>();
+  const second = Promise.withResolvers<unknown>();
+  let idle = false;
+  const context = {
+    ...piContext(() => idle),
+    ui: {
+      select: () => first.promise,
+      custom: () => second.promise,
+    },
+  };
+  await handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  eventHandlers.get("herdr:blocked")?.({ active: true, label: "approval" }, context);
+  await waitFor(() => requestStates(requests).length === 2);
+  const select = context.ui.select();
+  await waitFor(() => requestStates(requests).length === 3);
+  const custom = context.ui.custom();
+  await Bun.sleep(25);
+  // Same state/message is deduplicated, even with two live waits.
+  expect(requestStates(requests)).toEqual(["working", "blocked", "blocked"]);
+  idle = true;
+  handlers.get("agent_settled")?.({}, context);
+  first.resolve(undefined);
+  await select;
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["working", "blocked", "blocked"]);
+  second.resolve(undefined);
+  await custom;
+  await waitFor(() => requestStates(requests).length === 4);
+  expect(requestState(requests.at(-1))).toBe("blocked");
+  eventHandlers.get("herdr:blocked")?.({ active: false }, context);
+  await waitFor(() => requestStates(requests).length === 5);
+  expect(requestState(requests.at(-1))).toBe("idle");
+});
+
+test("Pi UI wrappers release sync failures and are restored on shutdown", async () => {
+  const requests = await startRecordingServer("pi-ui-shutdown");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+  const pending = Promise.withResolvers<unknown>();
+  const original = () => pending.promise;
+  const context = {
+    ...piContext(() => false),
+    ui: { custom: original, input: () => { throw new Error("cannot open"); } },
+  };
+  await handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  expect(() => context.ui.input()).toThrow("cannot open");
+  await waitFor(() => requestStates(requests).length === 3);
+  expect(requestStates(requests)).toEqual(["working", "blocked", "working"]);
+  const prompt = context.ui.custom();
+  await waitFor(() => requestStates(requests).length === 4);
+  handlers.get("session_shutdown")?.({}, context);
+  expect(context.ui.custom).toBe(original);
+  pending.resolve(undefined);
+  await prompt;
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["working", "blocked", "working", "blocked"]);
+});
+
+test("Pi explicitly blocked overlays request attention and survive later wrapper cleanup", async () => {
+  const requests = await startRecordingServer("pi-ui-blocked-overlay");
+  const { handlers, pi } = createExtensionHarness();
+  const { default: install } = await importFresh("./pi/herdr-agent-state.ts");
+  install(pi);
+  const pending = Promise.withResolvers<unknown>();
+  const context = { ...piContext(() => true), ui: { custom: (..._args: unknown[]) => pending.promise } };
+  await handlers.get("session_start")?.({ reason: "startup" }, context);
+  await waitFor(() => requestStates(requests).length === 1);
+  const wrapped = context.ui.custom;
+  const laterWrapper = (...args: unknown[]) => wrapped(...args);
+  context.ui.custom = laterWrapper;
+  const prompt = context.ui.custom(() => {}, {
+    overlay: true, blocked: { kind: "permission", message: "Approve plan" },
+  });
+  await waitFor(() => requestStates(requests).length === 2);
+  expect(requestStates(requests)).toEqual(["idle", "blocked"]);
+  pending.resolve(false);
+  expect(await prompt).toBe(false);
+  await waitFor(() => requestStates(requests).length === 3);
+  handlers.get("session_shutdown")?.({}, context);
+  expect(context.ui.custom).toBe(laterWrapper);
+  await context.ui.custom(() => {}, { overlay: true, blocked: { kind: "question", message: "stale" } });
+  await Bun.sleep(25);
+  expect(requestStates(requests)).toEqual(["idle", "blocked", "idle"]);
 });
 
 test("Pi reports the session replacement source", async () => {

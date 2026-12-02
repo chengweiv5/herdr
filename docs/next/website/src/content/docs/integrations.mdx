@@ -83,6 +83,8 @@ Herdr writes the bundled extension to:
 
 If `PI_CODING_AGENT_DIR` is set, Herdr writes to `$PI_CODING_AGENT_DIR/extensions/herdr-agent-state.ts` instead. Herdr creates the extensions directory when the Pi agent directory already exists. Uninstall removes only that extension file.
 
+Pi integration version `10` reports `blocked` while a selection, confirmation, input, editor, or interactive custom UI waits for you, including Plan mode questionnaires and ready-plan action menus. Answering, cancelling, or dismissing the interaction restores the running or idle state; overlapping prompts stay blocked until all waits finish. Passive overlays without explicit `blocked` metadata do not request attention. This uses Herdr's existing needs-attention notifications and sound settings; simply enabling Plan mode does not trigger a notification. Reinstall the integration after upgrading, then run `/reload` in idle Pi sessions (or restart Pi) to load it.
+
 ## OMP
 
 Install the OMP integration:

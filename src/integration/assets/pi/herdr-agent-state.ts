@@ -2,7 +2,7 @@
 // managed by herdr; reinstalling or updating the integration overwrites this file.
 // add custom hooks/plugins beside this file instead of editing it.
 // HERDR_INTEGRATION_ID=pi
-// HERDR_INTEGRATION_VERSION=9
+// HERDR_INTEGRATION_VERSION=10
 // @ts-nocheck
 
 import net from "node:net";
@@ -176,6 +176,52 @@ async function drainStateQueue(): Promise<void> {
   }
 }
 
+// Track each actual UI wait independently. Pi's ui_prompt events coalesce all
+// custom UIs, including long-lived passive overlays, and omit custom blocked
+// metadata. Wrapping here lets a questionnaire inside a preview still report
+// blocked without treating the preview itself as a request for attention.
+export function trackUserPrompts(ui, beginPrompt) {
+  let active = true;
+  const restores: (() => void)[] = [];
+  for (const name of ["select", "confirm", "input", "editor", "custom"]) {
+    const original = ui?.[name];
+    if (typeof original !== "function") {
+      continue;
+    }
+    const wrapped = function (...args) {
+      const options = name === "custom" ? args[1] : undefined;
+      if (!active || (options?.overlay && !options?.blocked)) {
+        return original.apply(ui, args);
+      }
+      const label = name === "custom" ? options?.blocked?.message : args[0];
+      const finish = beginPrompt(
+        typeof label === "string" && label.length > 0
+          ? label.split("\n")[0]
+          : "Waiting for user input",
+      );
+      try {
+        return original.apply(ui, args).finally(finish);
+      } catch (error) {
+        finish();
+        throw error;
+      }
+    };
+    ui[name] = wrapped;
+    restores.push(() => {
+      // Do not overwrite a wrapper installed later by another extension.
+      if (ui[name] === wrapped) {
+        ui[name] = original;
+      }
+    });
+  }
+  return () => {
+    active = false;
+    for (const restore of restores) {
+      restore();
+    }
+  };
+}
+
 export default function (pi) {
   if (!enabled()) {
     return;
@@ -187,8 +233,13 @@ export default function (pi) {
   let lastState: AgentState | undefined;
   let lastMessage: string | undefined;
   let rootSession = false;
+  const userPrompts = new Map<symbol, string>();
+  let restoreUserPrompts: (() => void) | undefined;
 
   function desiredState() {
+    if (userPrompts.size > 0) {
+      return { state: "blocked" as const, message: [...userPrompts.values()].pop() };
+    }
     if (blockedCount > 0) {
       return { state: "blocked" as const, message: blockedMessage };
     }
@@ -208,7 +259,7 @@ export default function (pi) {
     queueState(next.state, next.message);
   }
 
-  pi.events.on("herdr:blocked", (data) => {
+  const unsubscribeBlocked = pi.events.on("herdr:blocked", (data) => {
     if (!rootSession) {
       return;
     }
@@ -233,11 +284,31 @@ export default function (pi) {
       return;
     }
     rootSession = true;
+    restoreUserPrompts?.();
+    restoreUserPrompts = trackUserPrompts(ctx.ui, (label) => {
+      const id = Symbol();
+      userPrompts.set(id, label);
+      publishState();
+      return () => {
+        userPrompts.delete(id);
+        if (rootSession) {
+          publishState();
+        }
+      };
+    });
     updateSessionRef(ctx);
     await reportSession(event?.reason);
     // A reload can replace this extension mid-run without emitting another agent_start.
     agentActive = ctx?.isIdle?.() === false;
     publishState(true);
+  });
+
+  pi.on("session_shutdown", () => {
+    rootSession = false;
+    restoreUserPrompts?.();
+    restoreUserPrompts = undefined;
+    userPrompts.clear();
+    unsubscribeBlocked?.();
   });
 
   pi.on("agent_start", (_event, ctx) => {
