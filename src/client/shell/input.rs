@@ -656,6 +656,7 @@ impl ClientShellState {
         }
         if self.mode != ClientShellMode::Copy
             && self.copy_or_terminal_mode() != ClientShellMode::Copy
+            && !self.selection_survives_key(key)
             && self.selection.take().is_some()
         {
             self.stop_selection_autoscroll();
@@ -740,6 +741,26 @@ impl ClientShellState {
             ClientShellMode::Copy
         } else {
             ClientShellMode::Terminal
+        }
+    }
+
+    /// Whether the selection must survive this keypress so a bound plugin action
+    /// can still read it. The selection is otherwise cleared before dispatch,
+    /// which left every plugin action without `selected_text` (herdr#3380).
+    fn selection_survives_key(&self, key: &crate::input::TerminalKey) -> bool {
+        match self.mode {
+            ClientShellMode::Terminal => {
+                if self.config.keybinds.matches_prefix(key) {
+                    return true;
+                }
+                crate::input::resolve_direct_binding(&self.config.keybinds.keybinds, key)
+                    .is_some_and(|binding| hands_selection_to_plugin(&binding))
+            }
+            ClientShellMode::Prefix => {
+                crate::input::resolve_prefix_binding(&self.config.keybinds.keybinds, key)
+                    .is_some_and(|binding| hands_selection_to_plugin(&binding))
+            }
+            _ => false,
         }
     }
 
@@ -1182,4 +1203,14 @@ impl ClientShellState {
             super::push_target_event(ClientInputTarget::Pane(pane_id), event, outcome);
         }
     }
+}
+
+/// Whether a keybinding hands the current selection to a plugin action, which
+/// reads it at dispatch time instead of the clipboard (herdr#3380).
+fn hands_selection_to_plugin(binding: &crate::input::KeybindMatch) -> bool {
+    matches!(
+        binding,
+        crate::input::KeybindMatch::Command(command)
+            if command.action == crate::config::CustomCommandAction::PluginAction
+    )
 }
