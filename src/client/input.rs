@@ -349,6 +349,17 @@ fn classify_unix_input(
     sgr_pixels: bool,
     geometry: Option<crate::input::mouse::HostGeometry>,
 ) -> Option<ClientLoopEvent> {
+    // Only parse extra diagnostic fields when opted in; never log raw input bytes.
+    if tracing::enabled!(target: "herdr_link_hover", tracing::Level::DEBUG) {
+        if let Some(report) = crate::raw_input::parse_sgr_mouse_report(&data) {
+            let mouse = report.at_cell(0, 0);
+            tracing::debug!(target: "herdr_link_hover", stage = "mouse_input",
+                kind = ?mouse.kind, modifiers = ?mouse.modifiers,
+                raw_x = report.x, raw_y = report.y, sgr_pixels, ?geometry,
+                pixel_cell = ?geometry.and_then(|geometry| geometry.cell(report.x, report.y)),
+                dropped = sgr_pixels && geometry.is_none());
+        }
+    }
     if sgr_pixels && crate::raw_input::parse_sgr_mouse_report(&data).is_some() {
         return geometry.map(|geometry| ClientLoopEvent::PixelMouse(data, geometry));
     }

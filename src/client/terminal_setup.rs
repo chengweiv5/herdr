@@ -21,6 +21,10 @@ use crossterm::terminal::{DisableLineWrap, EnableLineWrap};
 
 use super::frame_output::clear_received_kitty_graphics;
 
+// OSC 22 changes the mouse pointer, not the text cursor. Unsupported hosts ignore it.
+pub(super) const LINK_POINTER_HAND: &[u8] = b"\x1b]22;hand2\x1b\\";
+pub(super) const LINK_POINTER_DEFAULT: &[u8] = b"\x1b]22;\x1b\\";
+
 // ---------------------------------------------------------------------------
 // Terminal setup / restore
 // ---------------------------------------------------------------------------
@@ -48,6 +52,7 @@ pub(super) fn setup_terminal_with_capabilities(
     ratatui::init();
     let mut terminal_guard = TerminalGuard {
         host_escape_disambiguation_active: false,
+        host_modifier_reporting_supported: false,
         host_sgr_pixel_mouse: None,
         buffered_host_input: Vec::new(),
         reset_keyboard_enhancements: false,
@@ -59,6 +64,9 @@ pub(super) fn setup_terminal_with_capabilities(
         #[cfg(windows)]
         restore_windows_input_mode: Arc::new(WindowsInputModeRestore::default()),
     };
+    if enable_client_protocols {
+        io::stdout().write_all(LINK_POINTER_DEFAULT)?;
+    }
     crate::terminal_modes::clear_host_mouse_reporting(&mut io::stdout())?;
     let host_color_scheme_reports =
         should_enable_host_color_scheme_reports(enable_client_protocols);
@@ -77,7 +85,11 @@ pub(super) fn setup_terminal_with_capabilities(
     let (host_probe, buffered_host_input) = if enable_client_protocols {
         terminal_guard.reset_keyboard_enhancements = true;
         push_keyboard_enhancement_flags()?;
+        // Probe the actual accepted flags, not merely CSI-u support. Restore the
+        // IME-compatible base while the client decides whether it needs modifier reports.
+        crate::terminal_modes::set_host_kitty_keyboard_report_all(&mut io::stdout(), true)?;
         let (probe, buffered_input) = query_host_capabilities(true);
+        crate::terminal_modes::set_host_kitty_keyboard_report_all(&mut io::stdout(), false)?;
         set_mouse_capture(mouse_capture, false)?;
         execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange)?;
         if host_color_scheme_reports {
@@ -124,6 +136,7 @@ pub(super) fn setup_terminal_with_capabilities(
     execute!(io::stdout(), DisableLineWrap)?;
 
     terminal_guard.host_escape_disambiguation_active = host_probe.escape_disambiguation;
+    terminal_guard.host_modifier_reporting_supported = host_probe.modifier_reporting;
     terminal_guard.host_sgr_pixel_mouse = host_probe.sgr_pixel_mouse;
     terminal_guard.buffered_host_input = buffered_host_input;
     Ok(terminal_guard)
@@ -136,6 +149,7 @@ pub(super) fn should_enable_host_color_scheme_reports(enable_client_protocols: b
 /// Guard that restores the terminal when dropped.
 pub(super) struct TerminalGuard {
     host_escape_disambiguation_active: bool,
+    host_modifier_reporting_supported: bool,
     host_sgr_pixel_mouse: Option<bool>,
     buffered_host_input: Vec<u8>,
     reset_keyboard_enhancements: bool,
@@ -166,6 +180,8 @@ struct HostKeyboardProbeResponses {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct HostTerminalProbe {
     pub(super) escape_disambiguation: bool,
+    /// Full report-all support, including releases, alternate keys and associated text.
+    pub(super) modifier_reporting: bool,
     /// None when the host did not answer; exact pixel input stays disabled.
     pub(super) sgr_pixel_mouse: Option<bool>,
 }
@@ -243,8 +259,16 @@ fn host_terminal_probe(responses: &HostKeyboardProbeResponses) -> HostTerminalPr
         Some(0 | 4) => Some(false),
         _ => None,
     };
+    let escape_disambiguation = host_escape_disambiguation_confirmed(responses);
+    let modifier_reporting = escape_disambiguation
+        && responses
+            .flags
+            .is_some_and(|flags| flags & 0b1_1111 == 0b1_1111);
+    tracing::debug!(target: "herdr_link_hover", stage = "keyboard_probe",
+        flags = ?responses.flags, complete = responses.primary_device_attributes, modifier_reporting);
     HostTerminalProbe {
-        escape_disambiguation: host_escape_disambiguation_confirmed(responses),
+        escape_disambiguation,
+        modifier_reporting,
         sgr_pixel_mouse,
     }
 }
@@ -411,6 +435,7 @@ pub(super) fn write_terminal_restore_postlude(
     }
     // Restore a visible cursor and reset DECSCUSR back to the terminal default.
     writer.write_all(b"\x1b[?25h\x1b[0 q")?;
+    writer.write_all(LINK_POINTER_DEFAULT)?;
     writer.flush()
 }
 
@@ -806,6 +831,10 @@ impl TerminalGuard {
         self.host_escape_disambiguation_active
     }
 
+    pub(super) fn host_modifier_reporting_supported(&self) -> bool {
+        self.host_modifier_reporting_supported
+    }
+
     /// Whether the host answered that it supports SGR pixel mouse reports.
     pub(super) fn host_sgr_pixel_mouse(&self) -> Option<bool> {
         self.host_sgr_pixel_mouse
@@ -965,6 +994,35 @@ mod tests {
     }
 
     #[cfg(not(windows))]
+    #[test]
+    fn modifier_reporting_requires_full_keyboard_flags_and_a_complete_probe() {
+        for flags in [
+            None,
+            Some(0),
+            Some(7),
+            Some(9),
+            Some(11),
+            Some(15),
+            Some(23),
+            Some(31),
+            Some(63),
+        ] {
+            for primary_device_attributes in [false, true] {
+                let responses = HostKeyboardProbeResponses {
+                    flags,
+                    primary_device_attributes,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    host_terminal_probe(&responses).modifier_reporting,
+                    primary_device_attributes && flags.is_some_and(|flags| flags & 31 == 31),
+                    "flags={flags:?}, complete={primary_device_attributes}"
+                );
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
     fn refresh_test_guard(
         kitty_confirmed: bool,
         client_protocols: bool,
@@ -972,6 +1030,7 @@ mod tests {
     ) -> TerminalGuard {
         TerminalGuard {
             host_escape_disambiguation_active: kitty_confirmed,
+            host_modifier_reporting_supported: false,
             host_sgr_pixel_mouse: None,
             buffered_host_input: Vec::new(),
             reset_keyboard_enhancements: client_protocols,

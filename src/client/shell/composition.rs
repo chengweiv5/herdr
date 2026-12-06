@@ -158,6 +158,9 @@ impl ClientShellState {
             self.reveal_navigation_workspace = true;
             self.reveal_mobile_workspace = true;
         }
+        if self.last_composed_size != Some((cols, rows)) {
+            self.forget_link_hover_position();
+        }
         self.last_composed_size = Some((cols, rows));
         let valid_navigation_target = self.mode == ClientShellMode::Navigate
             && self

@@ -75,6 +75,7 @@ pub(super) fn apply_reload(
         (None, None)
     };
     apply_client_shell_input_source_changes(state, prefix_input_source);
+    sync_client_shell_keyboard_report_all(state)?;
     if let Some(resize) = resize {
         if let Some(activation) = pending_activation.as_mut() {
             if let Err(error) = activation.update_resize(resize, endpoints) {

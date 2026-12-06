@@ -35,6 +35,8 @@ pub(super) struct ClientState {
     pub(super) blit_encoder: render_ansi::BlitEncoder,
     pub(super) image_files: image_files::FileTransport,
     pub(super) mouse_capture_active: bool,
+    /// None after a failed write: the next presentation must reassert the pointer.
+    pub(super) last_link_pointer: Option<bool>,
     pub(super) endpoint_mouse_capture_requested: bool,
     pub(super) endpoint_sgr_pixels_requested: bool,
     /// Latest physical host theme observations, retained so an endpoint selected after the
@@ -106,6 +108,7 @@ impl ClientState {
             blit_encoder: render_ansi::BlitEncoder::new(),
             image_files: image_files::FileTransport::default(),
             mouse_capture_active: false,
+            last_link_pointer: Some(false),
             endpoint_mouse_capture_requested: false,
             endpoint_sgr_pixels_requested: false,
             host_theme_updates: Vec::new(),
@@ -326,10 +329,22 @@ impl ClientState {
         &mut self,
         patch: shell::ClientComposedSurfacePatch,
     ) -> io::Result<bool> {
+        self.present_surface_patch_to(&mut io::stdout(), patch)
+    }
+
+    pub(super) fn present_surface_patch_to(
+        &mut self,
+        writer: &mut impl io::Write,
+        patch: shell::ClientComposedSurfacePatch,
+    ) -> io::Result<bool> {
         if self.presentation_frozen
             || self.repaint_pending
             || (self.kitty_graphics_enabled && !self.pending_native_cleanup.is_empty())
         {
+            tracing::debug!(target: "herdr_link_hover", stage = "presentation_deferred",
+                path = "patch", frozen = self.presentation_frozen,
+                repaint_pending = self.repaint_pending,
+                graphics_cleanup = !self.pending_native_cleanup.is_empty());
             crate::render_prof::event("client_surface_patch.fallback.repaint");
             return Ok(false);
         }
@@ -355,10 +370,9 @@ impl ClientState {
         };
         crate::render_prof::duration_since("client_surface_patch.encode", encode_started);
         let write_started = crate::render_prof::timer();
-        if !encoded.bytes.is_empty() {
-            let mut stdout = io::stdout();
-            stdout.write_all(&encoded.bytes)?;
-            stdout.flush()?;
+        if !encoded.bytes.is_empty() || self.last_link_pointer != Some(self.link_pointer_hand()) {
+            writer.write_all(&encoded.bytes)?;
+            self.flush_with_link_pointer(writer)?;
         }
         crate::render_prof::duration_since("client_surface_patch.write", write_started);
         let committed = self.blit_encoder.commit_patch(&rows, patch.cursor, encoded);
@@ -512,6 +526,38 @@ impl ClientState {
         let _ = self.try_present_frame(frame_data);
     }
 
+    fn link_pointer_hand(&self) -> bool {
+        self.mouse_capture_active
+            && self.shell_mouse_capture_preference
+            && self
+                .shell
+                .as_ref()
+                .is_some_and(|shell| shell.has_hovered_link())
+    }
+
+    fn flush_with_link_pointer(&mut self, writer: &mut impl io::Write) -> io::Result<()> {
+        let hand = self.link_pointer_hand();
+        tracing::debug!(target: "herdr_link_hover", stage = "pointer_decision", hand,
+            previous = ?self.last_link_pointer, capture = self.mouse_capture_active,
+            preference = self.shell_mouse_capture_preference,
+            shell = self.shell.is_some(),
+            hovered = self.shell.as_ref().is_some_and(|shell| shell.has_hovered_link()));
+        let changed = self.last_link_pointer != Some(hand);
+        if changed {
+            // Commit only after flush; partial writes must not suppress a later reset.
+            self.last_link_pointer = None;
+            writer.write_all(if hand {
+                terminal_setup::LINK_POINTER_HAND
+            } else {
+                terminal_setup::LINK_POINTER_DEFAULT
+            })?;
+        }
+        writer.flush()?;
+        self.last_link_pointer = Some(hand);
+        tracing::debug!(target: "herdr_link_hover", stage = "pointer_committed", hand, changed);
+        Ok(())
+    }
+
     fn write_composed_output(
         &mut self,
         writer: &mut impl io::Write,
@@ -536,7 +582,7 @@ impl ClientState {
         } else {
             writer.write_all(encoded)?;
         }
-        writer.flush()?;
+        self.flush_with_link_pointer(writer)?;
         if self.kitty_graphics_enabled {
             self.pending_native_cleanup.clear();
         }
@@ -559,6 +605,8 @@ impl ClientState {
         frame_data: impl Into<frame_output::ComposedFrame>,
     ) -> bool {
         if self.presentation_frozen {
+            tracing::debug!(target: "herdr_link_hover", stage = "presentation_deferred",
+                path = "frame", frozen = true);
             return false;
         }
         let frame_output::ComposedFrame {

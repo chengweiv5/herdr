@@ -230,6 +230,9 @@ fn run_client_with_mode(
     };
 
     crate::logging::startup("client");
+    debug!(target: "herdr_link_hover", stage = "enabled", version = 1,
+        pid = std::process::id(), mouse_capture, client_rendered_shell,
+        remote = is_remote_client_process());
     info!(path = %socket_path.display(), "{log_message}");
 
     let endpoint_catalog = if client_rendered_shell && !is_remote_client_process() {
@@ -457,6 +460,7 @@ async fn run_client_loop(
         blit_encoder: render_ansi::BlitEncoder::new(),
         image_files: image_files::FileTransport::from_environment(),
         mouse_capture_active: config.mouse_capture_active,
+        last_link_pointer: Some(false),
         endpoint_mouse_capture_requested: false,
         endpoint_sgr_pixels_requested: false,
         host_theme_updates: Vec::new(),
@@ -496,6 +500,9 @@ async fn run_client_loop(
     let mut federated = endpoint_catalog.has_enabled_ssh();
     if let Some(shell) = state.shell.as_mut() {
         shell.set_host_reports_key_releases(config.host_escape_disambiguation_active);
+        shell.set_host_modifier_reporting_supported(
+            _terminal_guard.host_modifier_reporting_supported(),
+        );
         shell.set_host_erase_byte(crate::platform::terminal_erase_byte());
         shell.set_graphics_cell_size(initial_cell_width_px, initial_cell_height_px);
         shell.set_endpoint_catalog(&endpoint_catalog.ssh);
@@ -523,6 +530,7 @@ async fn run_client_loop(
             );
         }
     }
+    sync_client_shell_keyboard_report_all(&mut state)?;
     let host_mouse_capture_active = Arc::new(AtomicBool::new(state.mouse_capture_active));
     // Cell size reported by the host terminal, packed as width<<32 | height.
     // Zero means the host has not reported one.

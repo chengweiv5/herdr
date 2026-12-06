@@ -92,10 +92,15 @@ fn push_host_theme_update(
 
 impl ClientShellState {
     pub(crate) fn host_keyboard_report_all_requested(&self) -> bool {
+        // Keep reporting stable while capture is enabled, not toggled as the pointer moves.
         matches!(
             self.mode,
             ClientShellMode::Prefix | ClientShellMode::Navigate
-        )
+        ) || self.config.mouse_capture && self.host_modifier_reporting_supported
+    }
+
+    pub(crate) fn set_host_modifier_reporting_supported(&mut self, supported: bool) {
+        self.host_modifier_reporting_supported = supported;
     }
 
     pub(crate) fn set_host_reports_key_releases(&mut self, reports: bool) {
@@ -106,8 +111,8 @@ impl ClientShellState {
         self.host_reports_all_keys = reports_all;
     }
 
-    /// While the pane asks for every key as an escape code, committed text
-    /// (IME, compose) must reach it as text, not as invented key reports.
+    /// While the host reports every key as an escape code, committed text
+    /// (IME, compose) must reach the pane as text, not as invented key reports.
     /// On a Kitty host switched to report-all, typed keys arrive as reports,
     /// so any plain text is a commit (kitty sends those as text too). A legacy
     /// host sends both as plain text; non-ASCII text has no key in the
@@ -166,7 +171,10 @@ impl ClientShellState {
             return ClientShellInput::default();
         };
         let Some((column, row)) = geometry.cell(report.x, report.y) else {
-            return ClientShellInput::default();
+            return ClientShellInput {
+                repaint: self.forget_link_hover_position(),
+                ..ClientShellInput::default()
+            };
         };
         self.host_mouse_pixels = Some(crate::input::mouse::HostPixels {
             x: report.x,
@@ -235,7 +243,14 @@ impl ClientShellState {
                 },
                 other => other,
             };
+            if let RawInputEvent::Mouse(mouse) = &event {
+                self.link_hover_mouse = self
+                    .last_composed_size
+                    .filter(|_| self.config.mouse_capture && self.outer_focused != Some(false))
+                    .map(|size| (*mouse, size));
+            }
             if self.handle_machine_badge_event(&event, &mut outcome) {
+                outcome.repaint |= self.forget_link_hover_position();
                 continue;
             }
             if let Some(update) = host_theme_update(&event) {
@@ -326,7 +341,7 @@ impl ClientShellState {
                         .push(ClientMessage::ClientShellFocus { focused: true });
                 }
                 RawInputEvent::OuterFocusLost => {
-                    outcome.repaint |= self.clear_link_hover();
+                    outcome.repaint |= self.forget_link_hover_position();
                     self.outer_focused = Some(false);
                     self.release_input_leases(&mut outcome);
                     outcome
@@ -375,6 +390,12 @@ impl ClientShellState {
         key: crate::input::TerminalKey,
         outcome: &mut ClientShellInput,
     ) {
+        if matches!(key.code, KeyCode::Modifier(_)) {
+            self.update_link_hover_modifier(&key, outcome);
+            // Hosts may report only aggregate transitions (left Ctrl down, right Ctrl up).
+            // These UI-only events must not leave unmatched held-key leases behind.
+            return;
+        }
         outcome.repaint |= self.clear_link_hover();
         if self.copy_operation_in_flight {
             self.copy_input_queue.push_back(key);

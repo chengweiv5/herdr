@@ -31,10 +31,63 @@ pub(super) struct LinkHover {
 }
 
 impl ClientShellState {
+    pub(in crate::client) fn has_hovered_link(&self) -> bool {
+        self.link_hover.as_ref().is_some_and(|hover| {
+            !hover.regions.is_empty() && self.link_hover_target_current(&hover.target)
+        })
+    }
+
     pub(super) fn clear_link_hover(&mut self) -> bool {
-        self.link_hover
-            .take()
-            .is_some_and(|hover| !hover.regions.is_empty())
+        let hover = self.link_hover.take();
+        if let Some(hover) = &hover {
+            tracing::debug!(target: "herdr_link_hover", stage = "hover_cleared",
+                regions = hover.regions.len(), resolved = hover.resolved);
+        }
+        hover.is_some_and(|hover| !hover.regions.is_empty())
+    }
+
+    pub(super) fn forget_link_hover_position(&mut self) -> bool {
+        self.link_hover_mouse = None;
+        self.clear_link_hover()
+    }
+
+    pub(super) fn update_link_hover_modifier(
+        &mut self,
+        key: &crate::input::TerminalKey,
+        outcome: &mut ClientShellInput,
+    ) {
+        let Some((mut mouse, size)) = self.link_hover_mouse else {
+            outcome.repaint |= self.clear_link_hover();
+            return;
+        };
+        if self.last_composed_size != Some(size)
+            || matches!(
+                mouse.kind,
+                MouseEventKind::Down(_) | MouseEventKind::Drag(_)
+            )
+        {
+            outcome.repaint |= self.forget_link_hover_position();
+            return;
+        }
+        mouse.kind = MouseEventKind::Moved;
+        mouse.modifiers = key.modifiers;
+        // On release, the aggregate bit may remain set because the other Ctrl is held.
+        if key.kind != crossterm::event::KeyEventKind::Release
+            && matches!(
+                key.code,
+                crossterm::event::KeyCode::Modifier(
+                    crossterm::event::ModifierKeyCode::LeftControl
+                        | crossterm::event::ModifierKeyCode::RightControl
+                )
+            )
+        {
+            mouse.modifiers.insert(KeyModifiers::CONTROL);
+        }
+        tracing::debug!(target: "herdr_link_hover", stage = "modifier_key",
+            kind = ?key.kind, control = mouse.modifiers.contains(KeyModifiers::CONTROL),
+            col = mouse.column, row = mouse.row);
+        // Recompute feedback only; never synthesize mouse input for the pane or click handlers.
+        self.update_link_hover(mouse, outcome);
     }
 
     fn link_hover_allowed(&self) -> bool {
@@ -74,15 +127,26 @@ impl ClientShellState {
             .as_ref()
             .is_some_and(|hover| !self.link_hover_target_current(&hover.target))
         {
+            tracing::debug!(target: "herdr_link_hover", stage = "hover_invalidated",
+                snapshot_revision = ?self.snapshot.as_ref().map(|snapshot| snapshot.revision),
+                surface_projection = ?self.pane_surface.as_ref().map(|surface| surface.projection_revision));
             self.clear_link_hover();
         }
     }
 
     pub(super) fn update_link_hover(&mut self, mouse: MouseEvent, outcome: &mut ClientShellInput) {
-        if mouse.kind != MouseEventKind::Moved
-            || !mouse.modifiers.contains(KeyModifiers::CONTROL)
-            || !self.link_hover_allowed()
-        {
+        let control = mouse.modifiers.contains(KeyModifiers::CONTROL);
+        tracing::debug!(target: "herdr_link_hover", stage = "hover_input", control,
+            kind = ?mouse.kind, modifiers = ?mouse.modifiers, col = mouse.column, row = mouse.row,
+            allowed = self.link_hover_allowed(), capture = self.config.mouse_capture,
+            mode = ?self.mode, focused = ?self.outer_focused,
+            overlay = self.overlay.is_some(), popup = self.popup_terminal_id.is_some(),
+            chrome_drag = self.chrome_drag.is_some(), pane_gesture = self.pane_mouse_gesture.is_some(),
+            pane_hits = self.hits.panes.len());
+        // Feedback must require the same modifier as link activation.
+        if mouse.kind != MouseEventKind::Moved || !control || !self.link_hover_allowed() {
+            tracing::debug!(target: "herdr_link_hover", stage = "hover_rejected",
+                reason = if control { "input_gate" } else { "control_required" });
             outcome.repaint |= self.clear_link_hover();
             return;
         }
@@ -92,6 +156,7 @@ impl ClientShellState {
             .iter()
             .find(|hit| contains(hit.inner_rect, (mouse.column, mouse.row)))
         else {
+            tracing::debug!(target: "herdr_link_hover", stage = "hover_rejected", reason = "outside_pane");
             outcome.repaint |= self.clear_link_hover();
             return;
         };
@@ -101,6 +166,7 @@ impl ClientShellState {
                 .iter()
                 .find(|pane| pane.pane_id == hit.pane_id)
         }) else {
+            tracing::debug!(target: "herdr_link_hover", stage = "hover_rejected", reason = "missing_surface_pane");
             outcome.repaint |= self.clear_link_hover();
             return;
         };
@@ -113,7 +179,17 @@ impl ClientShellState {
             row: mouse.row.saturating_sub(hit.inner_rect.y),
             col: mouse.column.saturating_sub(hit.inner_rect.x),
         };
+        tracing::debug!(target: "herdr_link_hover", stage = "hover_target",
+            col = target.col, row = target.row, inner_rect = ?target.inner_rect,
+            source_rect = ?target.source_rect, content_revision = target.content_revision,
+            current = self.link_hover_target_current(&target),
+            offset_from_bottom = ?target.offset_from_bottom,
+            snapshot_revision = ?self.snapshot.as_ref().map(|snapshot| snapshot.revision),
+            surface_projection = ?self.pane_surface.as_ref().map(|surface| surface.projection_revision),
+            same_boot = self.pane_surface.as_ref().zip(self.snapshot.as_ref())
+                .is_some_and(|(surface, snapshot)| surface.boot_id == snapshot.boot_id));
         if !self.link_hover_target_current(&target) || !target.content_revision.is_multiple_of(2) {
+            tracing::debug!(target: "herdr_link_hover", stage = "hover_rejected", reason = "stale_target");
             outcome.repaint |= self.clear_link_hover();
             return;
         }
@@ -125,6 +201,7 @@ impl ClientShellState {
                         .iter()
                         .any(|region| region_contains(region, target.col, target.row)))
         }) {
+            tracing::debug!(target: "herdr_link_hover", stage = "hover_cached");
             self.request_link_hover(outcome);
             return;
         }
@@ -132,6 +209,8 @@ impl ClientShellState {
         let explicit = self.explicit_link_regions(&target);
         let resolved = explicit.is_some();
         let regions = explicit.unwrap_or_default();
+        tracing::debug!(target: "herdr_link_hover", stage = "hover_prepared",
+            control, explicit = resolved, regions = regions.len());
         outcome.repaint |= !regions.is_empty();
         self.link_hover = Some(LinkHover {
             target,
@@ -147,12 +226,14 @@ impl ClientShellState {
             .values()
             .any(|pending| matches!(pending.kind, PendingEndpointKind::PaneLinkResolve { .. }))
         {
+            tracing::debug!(target: "herdr_link_hover", stage = "resolve_pending");
             return;
         }
         let Some(hover) = self.link_hover.as_ref().filter(|hover| !hover.resolved) else {
             return;
         };
         if !self.link_hover_target_current(&hover.target) {
+            tracing::debug!(target: "herdr_link_hover", stage = "resolve_stale");
             return;
         }
         let target = hover.target.clone();
@@ -165,11 +246,15 @@ impl ClientShellState {
                 .and_then(|endpoint| endpoint.methods.as_ref())
                 .is_some_and(|methods| methods.iter().any(|method| method == "pane.link.resolve"))
         {
+            tracing::debug!(target: "herdr_link_hover", stage = "resolve_unavailable",
+                online = self.endpoint_is_online(&self.active_endpoint_id));
             if let Some(hover) = self.link_hover.as_mut() {
                 hover.resolved = true;
             }
             return;
         }
+        tracing::debug!(target: "herdr_link_hover", stage = "resolve_requested",
+            col = target.col, row = target.row, content_revision = target.content_revision);
         self.push_endpoint_method_with_kind(
             crate::api::schema::Method::PaneLinkResolve(PaneLinkActivateParams {
                 pane_id: target.pane_id.clone(),
@@ -188,6 +273,11 @@ impl ClientShellState {
         target: LinkHoverTarget,
         result: Result<crate::api::schema::ResponseResult, ClientShellEndpointError>,
     ) -> (bool, Vec<ClientShellAction>) {
+        tracing::debug!(target: "herdr_link_hover", stage = "resolve_completed",
+            ok = result.is_ok(), col = target.col, row = target.row,
+            content_revision = target.content_revision,
+            current = self.link_hover_target_current(&target),
+            same_hover = self.link_hover.as_ref().is_some_and(|hover| hover.target == target));
         let cancelled = result
             .as_ref()
             .err()
@@ -215,6 +305,7 @@ impl ClientShellState {
                 }
                 _ => Vec::new(),
             };
+            tracing::debug!(target: "herdr_link_hover", stage = "resolve_applied", regions = regions.len());
             outcome.repaint = !regions.is_empty();
             self.link_hover = Some(LinkHover {
                 target,
@@ -255,9 +346,14 @@ impl ClientShellState {
                     .flatten()
             })
         };
-        let hyperlink = hyperlink_at(target.col, target.row)?;
+        let hyperlink = hyperlink_at(target.col, target.row);
+        tracing::debug!(target: "herdr_link_hover", stage = "local_metadata",
+            cell = cell(target.col, target.row).is_some(), link_index = ?hyperlink,
+            links = surface.frame.hyperlinks.len(), width = surface.frame.width, height = surface.frame.height);
+        let hyperlink = hyperlink?;
         let uri = surface.frame.hyperlinks.get(hyperlink as usize)?;
         if crate::app::actions::safe_web_url(uri).is_none() {
+            tracing::debug!(target: "herdr_link_hover", stage = "local_link_rejected", reason = "unsafe_url");
             return Some(Vec::new());
         }
         let width = usize::from(rect.width);

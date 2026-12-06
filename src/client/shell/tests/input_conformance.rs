@@ -423,6 +423,105 @@ impl HerdrPath {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn stationary_hover_report_all_keeps_pane_keyboard_bytes_transparent() {
+    let mut scored = 0;
+    for (pane_name, pane_mode) in PANE_MODES {
+        for key in KEYS.iter().filter(|key| {
+            matches!(
+                key.name,
+                "a" | "b"
+                    | "c"
+                    | "space"
+                    | "enter"
+                    | "tab"
+                    | "backspace"
+                    | "escape"
+                    | "left"
+                    | "f5"
+            )
+        }) {
+            for mods in [
+                0,
+                ghostty::MOD_CTRL,
+                ghostty::MOD_ALT,
+                ghostty::MOD_SHIFT,
+                ghostty::MOD_CTRL | ghostty::MOD_SHIFT,
+                ghostty::MOD_ALT | ghostty::MOD_SHIFT,
+            ] {
+                let (press, release) = Oracle::new(b"\x1b[>31u").keystroke(*key, mods);
+                let (mut want_press, want_release) = Oracle::new(pane_mode).keystroke(*key, mods);
+                // Preserve the same classic-shell exceptions as the existing conformance suite.
+                if let Some(classic) = legacy_shell_exception(pane_mode, key.name, mods) {
+                    want_press = classic;
+                }
+                let mut herdr = HerdrPath::new(HostProfile::Kitty, pane_mode);
+                herdr.state.set_host_modifier_reporting_supported(true);
+                assert!(herdr.state.host_keyboard_report_all_requested());
+                herdr.state.set_host_reports_all_keys(true);
+                let Some(mut got) = herdr.feed(&press) else {
+                    continue;
+                };
+                got.extend(herdr.feed(&release).unwrap_or_default());
+                let want = [want_press, want_release].concat();
+                assert_eq!(
+                    normalize_kitty_press(&got),
+                    normalize_kitty_press(&want),
+                    "{pane_name} {} {}: got {}, want {}",
+                    key.name,
+                    mods_name(mods),
+                    show(&got),
+                    show(&want)
+                );
+                scored += 1;
+            }
+        }
+    }
+    assert!(
+        scored > 400,
+        "must exercise pane input, not only Herdr-owned bindings"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn stationary_hover_report_all_keeps_ime_commits_and_held_keys() {
+    for (pane_name, pane_mode) in PANE_MODES {
+        let mut herdr = HerdrPath::new(HostProfile::Kitty, pane_mode);
+        herdr.state.set_host_modifier_reporting_supported(true);
+        herdr.state.set_host_reports_all_keys(true);
+        for text in ["中文输入", "かな", "é", "🙂", "ascii commit"] {
+            assert_eq!(
+                herdr.feed(text.as_bytes()).unwrap(),
+                text.as_bytes(),
+                "{pane_name}"
+            );
+        }
+        assert!(
+            herdr.feed(b"\x1b[O").unwrap().is_empty(),
+            "IME must not invent releases"
+        );
+        herdr.feed(b"\x1b[I");
+        // A real held key still gets its release across a plain-text IME commit.
+        herdr.feed(b"\x1b[120;;120u");
+        // A host may only emit aggregate Ctrl transitions, not a paired event for each side.
+        for modifier in [b"\x1b[57442;5u".as_slice(), b"\x1b[57448;1:3u"] {
+            assert!(herdr.feed(modifier).unwrap().is_empty());
+        }
+        assert_eq!(
+            herdr.state.input_leases.len(),
+            1,
+            "only the real x key may remain held"
+        );
+        herdr.feed("中文".as_bytes());
+        let got = herdr.feed(b"\x1b[120;1:3u").unwrap();
+        let x = *KEYS.iter().find(|key| key.name == "x").unwrap();
+        let (_, want) = Oracle::new(pane_mode).keystroke(x, 0);
+        assert_eq!(got, want, "{pane_name}: held x release");
+    }
+}
+
 /// Kitty's default event type is press, so `;mods:1` and `;mods` are the same
 /// report. Strip the explicit form so equivalent encodings compare equal.
 fn normalize_kitty_press(bytes: &[u8]) -> Vec<u8> {

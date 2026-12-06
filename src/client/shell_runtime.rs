@@ -112,6 +112,8 @@ pub(super) fn sync_client_shell_keyboard_report_all(
     crate::terminal_modes::set_host_kitty_keyboard_report_all(&mut io::stdout(), desired)
         .map_err(ClientError::ConnectionFailed)?;
     state.keyboard_report_all_active = desired;
+    tracing::debug!(target: "herdr_link_hover", stage = "keyboard_mode",
+        report_all = desired, pane_requested = state.pane_keyboard_report_all);
     if let Some(shell) = state.shell.as_mut() {
         shell.set_host_reports_all_keys(desired);
     }

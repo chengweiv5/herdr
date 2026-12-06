@@ -29,6 +29,8 @@ Windows Terminal can still intercept URLs it detects in visible text. For reliab
 
 If you configure `ui.right_click_passthrough_modifier`, that modifier plus right-click sends right-click, hold, and drag gestures to mouse-reporting pane apps. To make normal right-click go to one pane app, choose **Send right-clicks to pane** from that pane's menu or run `herdr pane input --current --right-click pane` inside it. Right-click the pane frame to reopen Herdr's menu.
 
+When mouse capture is enabled, hold Ctrl over a link to request a pointing-hand cursor from terminals supporting OSC 22, provided the terminal honors pointer changes while mouse reporting is enabled. Both labeled hyperlinks and plain-text URLs require Ctrl for Herdr's hover feedback, matching Ctrl-click activation; ordinary hovering does not request a hand. Unsupported terminals retain the underline feedback. Moving away, changing pane content, losing focus, receiving a Ctrl-release event, or leaving the client restores the default pointer. On terminals that confirm enhanced keyboard reporting, pressing or releasing Ctrl updates feedback at the last pointer position without moving the mouse. Other terminals require a slight movement after either modifier change. Plugin priority is unchanged. Hovering never opens a link or runs a plugin.
+
 ## Run an agent
 
 Start your coding agent in a pane:

@@ -135,6 +135,8 @@ fn spawn_client_process_with_args_and_env(
     cmd.env_remove("HERDR_CLIENT_SOCKET_PATH");
     cmd.env("SHELL", "/bin/sh");
     cmd.env_remove("HERDR_ENV");
+    // Each fixture opts in explicitly instead of inheriting an interactive diagnostic filter.
+    cmd.env_remove("HERDR_LOG");
     for (key, value) in extra_env {
         cmd.env(key, value);
     }
@@ -185,9 +187,16 @@ fn spawn_server_with_config(
         })
         .unwrap();
 
-    let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_herdr"));
+    let binary = std::env::var_os("HERDR_TEST_SERVER_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herdr")));
+    let mut cmd = CommandBuilder::new(binary);
     support::isolate_herdr_test_process(&mut cmd);
     cmd.arg("server");
+    cmd.env(
+        "HERDR_CONFIG_PATH",
+        config_home.join(app_dir_name()).join("config.toml"),
+    );
     cmd.env("XDG_CONFIG_HOME", config_home);
     cmd.env("XDG_RUNTIME_DIR", runtime_dir);
     cmd.env("HERDR_SOCKET_PATH", api_socket_path);
@@ -789,6 +798,331 @@ fn sigwinch_refreshes_host_palette_without_resizing() {
 /// normal attach-phase output, so matching the whole buffer is meaningless.
 fn output_len(output: &SharedOutput) -> usize {
     output.lock().unwrap_or_else(|p| p.into_inner()).text.len()
+}
+
+#[test]
+fn labeled_link_hover_uses_real_mouse_input_and_frames() {
+    assert_labeled_link_hover(false, None);
+}
+
+#[test]
+fn remote_labeled_link_hover_uses_real_mouse_input_and_frames() {
+    assert_labeled_link_hover(true, None);
+}
+
+#[test]
+fn remote_stationary_ctrl_hover_uses_negotiated_modifier_reports() {
+    assert_labeled_link_hover(true, Some(31));
+}
+
+#[test]
+fn remote_partial_keyboard_host_retains_mouse_hover_fallback() {
+    assert_labeled_link_hover(true, Some(15));
+}
+
+fn assert_labeled_link_hover(remote: bool, keyboard_flags: Option<u16>) {
+    let modifier_host = keyboard_flags.is_some_and(|flags| flags & 31 == 31);
+    let _lock = test_lock();
+    let base = PathBuf::from(format!(
+        "/var/tmp/herdr-pointer-probe-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let config_home = base.join("config");
+    let runtime_dir = base.join("runtime");
+    let api_socket = runtime_dir.join("herdr.sock");
+    let client_socket = runtime_dir.join("herdr-client.sock");
+    let config = std::env::var("HERDR_TEST_POINTER_CONFIG")
+        .unwrap_or_else(|_| "onboarding = false\n".to_owned());
+    let (server, client, output) = if remote {
+        attach_pointer_client_via_fake_ssh(
+            &base,
+            &config_home,
+            &runtime_dir,
+            &api_socket,
+            &client_socket,
+            &config,
+            keyboard_flags,
+        )
+    } else {
+        attach_thin_client_with_config(
+            &config_home,
+            &runtime_dir,
+            &api_socket,
+            &client_socket,
+            &config,
+        )
+    };
+    let created = send_json_request(
+        &api_socket,
+        &serde_json::json!({
+            "id": "pointer-workspace", "method": "workspace.create",
+            "params": {"cwd": base, "focus": true, "label": "pointer-probe"}
+        })
+        .to_string(),
+    );
+    let pane = created["result"]["root_pane"]["pane_id"].as_str().unwrap();
+    send_pane_shell_command(&api_socket, pane,
+        "printf '\\033[2J\\033[H\\033]8;;https://example.test/PRIVATE_LINK_TOKEN\\033\\\\手形测试\\033]8;;\\033\\\\\\n'");
+    let screen_text = || {
+        let bytes = output.lock().unwrap().bytes.clone();
+        terminal_screen::text(&bytes, 80, 24)
+    };
+    assert!(
+        wait_until(Duration::from_secs(5), Duration::from_millis(20), || {
+            let screen = screen_text();
+            screen.contains("手形测试") && !screen.contains("printf")
+        }),
+        "link must be rendered: {}",
+        screen_text()
+    );
+    let screen = screen_text();
+    let (row, col) = screen
+        .lines()
+        .enumerate()
+        .find_map(|(row, line)| {
+            line.find("手形测试").map(|col| {
+                (
+                    row + 1,
+                    unicode_width::UnicodeWidthStr::width(&line[..col]) + 1,
+                )
+            })
+        })
+        .unwrap();
+    assert!(read_output(&output).contains("\x1b[?1003h"));
+    let mut input = client._master.as_ref().unwrap().take_writer().unwrap();
+    for (code, x, y, pointer) in [
+        (51, col, row, "\x1b]22;hand2\x1b\\"),
+        // Releasing Ctrl must reset the pointer even while still over the same label.
+        (35, col, row, "\x1b]22;\x1b\\"),
+        (51, col, row, "\x1b]22;hand2\x1b\\"),
+        (51, 1, 1, "\x1b]22;\x1b\\"),
+    ] {
+        let watermark = output_len(&output);
+        assert!(
+            wait_until(Duration::from_secs(3), Duration::from_millis(30), || {
+                input
+                    .write_all(format!("\x1b[<{code};{x};{y}M").as_bytes())
+                    .unwrap();
+                read_output(&output)[watermark..].contains(pointer)
+            }),
+            "mouse {code} at {x},{y} must emit {pointer:?}; screen={screen:?}, output={:?}",
+            &read_output(&output)[watermark..]
+        );
+    }
+    let log_config = if remote {
+        base.join("local-config")
+    } else {
+        config_home.clone()
+    };
+    let log_path = log_config.join(app_dir_name()).join("herdr-client.log");
+    let diagnostic_log = || fs::read_to_string(&log_path).unwrap_or_default();
+    if remote {
+        if modifier_host {
+            let watermark = output_len(&output);
+            let log_start = diagnostic_log().len();
+            input
+                .write_all(format!("\x1b[<35;{col};{row}M").as_bytes())
+                .unwrap();
+            assert!(wait_until(
+                Duration::from_secs(3),
+                Duration::from_millis(10),
+                || {
+                    diagnostic_log()
+                        .get(log_start..)
+                        .unwrap_or("")
+                        .contains("reason=\"control_required\"")
+                }
+            ));
+            assert!(!read_output(&output)[watermark..].contains("\x1b]22;hand2\x1b\\"));
+            // No mouse packets between these key presses and releases.
+            for (bytes, pointer) in [
+                (b"\x1b[57442;5u".as_slice(), "\x1b]22;hand2\x1b\\"),
+                (b"\x1b[57442;1:3u", "\x1b]22;\x1b\\"),
+                (b"\x1b[57448;5u", "\x1b]22;hand2\x1b\\"),
+                (b"\x1b[57448;1:3u", "\x1b]22;\x1b\\"),
+            ] {
+                let watermark = output_len(&output);
+                input.write_all(bytes).unwrap();
+                assert!(
+                    wait_until(Duration::from_secs(3), Duration::from_millis(10), || {
+                        read_output(&output)[watermark..].contains(pointer)
+                    }),
+                    "stationary modifier must emit {pointer:?}: {}",
+                    diagnostic_log()
+                );
+            }
+            assert!(diagnostic_log().contains("stage=\"keyboard_mode\" report_all=true"));
+            assert!(diagnostic_log().contains("stage=\"modifier_key\""));
+        }
+        if keyboard_flags.is_some() && !modifier_host {
+            assert!(!diagnostic_log().contains("stage=\"keyboard_mode\" report_all=true"));
+            assert_eq!(
+                read_output(&output).matches("\x1b[>31u").count(),
+                1,
+                "a partial host must only see the bounded startup probe"
+            );
+        }
+        input.write_all(b"PRIVATE_TYPED_TEXT\x15").unwrap();
+        // A Ctrl-hover over blank pane cells must take the optional server lookup path.
+        input
+            .write_all(format!("\x1b[<51;{};{row}M", col + 12).as_bytes())
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), Duration::from_millis(20), || {
+                diagnostic_log().contains("stage=\"resolve_completed\"")
+            }),
+            "Ctrl-hover resolution must be diagnosed: {}",
+            diagnostic_log()
+        );
+        input
+            .write_all(format!("\x1b[O\x1b[<51;{col};{row}M").as_bytes())
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), Duration::from_millis(20), || {
+                diagnostic_log().lines().any(|line| {
+                    line.contains("stage=\"hover_input\"")
+                        && line.contains("focused=Some(false)")
+                        && line.contains("allowed=false")
+                })
+            }),
+            "focus-loss gate must be diagnosed: {}",
+            diagnostic_log()
+        );
+        let log = diagnostic_log();
+        for stage in [
+            "enabled",
+            "mouse_input",
+            "hover_input",
+            "hover_target",
+            "local_metadata",
+            "hover_prepared",
+            "hover_rejected",
+            "resolve_requested",
+            "resolve_completed",
+            "pointer_decision",
+            "pointer_committed",
+        ] {
+            assert!(
+                log.contains(&format!("stage=\"{stage}\"")),
+                "missing {stage}: {log}"
+            );
+        }
+        assert!(log.contains("hand=true") && log.contains("hand=false"));
+        for private in [
+            "https://",
+            "example.test",
+            "PRIVATE_LINK_TOKEN",
+            "手形测试",
+            "PRIVATE_TYPED_TEXT",
+            "printf",
+        ] {
+            assert!(!log.contains(private), "diagnostics leaked {private}");
+        }
+    } else {
+        assert!(
+            !diagnostic_log().contains("herdr_link_hover"),
+            "diagnostics must be opt-in"
+        );
+    }
+    drop(input);
+    drop(client);
+    cleanup_spawned_herdr(server, base);
+}
+
+fn attach_pointer_client_via_fake_ssh(
+    base: &std::path::Path,
+    config_home: &PathBuf,
+    runtime_dir: &PathBuf,
+    api_socket: &PathBuf,
+    client_socket: &PathBuf,
+    config: &str,
+    keyboard_flags: Option<u16>,
+) -> (SpawnedHerdr, SpawnedHerdr, SharedOutput) {
+    use std::os::unix::fs::PermissionsExt;
+    let server =
+        spawn_server_with_config(config_home, runtime_dir, api_socket, client_socket, config);
+    wait_for_socket(api_socket, Duration::from_secs(10));
+    wait_for_socket(client_socket, Duration::from_secs(10));
+    let local_config = base.join("local-config");
+    let local_runtime = base.join("local-runtime");
+    fs::create_dir_all(local_config.join(app_dir_name())).unwrap();
+    fs::write(
+        local_config.join(app_dir_name()).join("config.toml"),
+        config,
+    )
+    .unwrap();
+    fs::create_dir_all(&local_runtime).unwrap();
+    let bin = base.join("bin");
+    let home = base.join("remote-home");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    let server_binary = std::env::var_os("HERDR_TEST_SERVER_BINARY")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_BIN_EXE_herdr")));
+    std::os::unix::fs::symlink(server_binary, bin.join("herdr")).unwrap();
+    let quote =
+        |path: &std::path::Path| format!("'{}'", path.display().to_string().replace('\'', "'\\''"));
+    fs::write(bin.join("ssh"), format!(
+        "#!/bin/sh\nexport HOME={} XDG_CONFIG_HOME={} XDG_RUNTIME_DIR={} HERDR_SOCKET_PATH={} HERDR_CONFIG_PATH={}\nunset HERDR_CLIENT_SOCKET_PATH HERDR_SESSION\ncontrol=; previous=; configuration=\nfor arg do\n  if [ \"$previous\" = -S ]; then control=$arg; fi\n  if [ \"$arg\" = -G ]; then configuration=yes; fi\n  previous=$arg; last=$arg\ndone\nif [ -n \"$configuration\" ]; then printf 'controlpath %s\\n' \"$control\"; exit 0; fi\nexec /bin/sh -c \"$last\"\n",
+        quote(&home), quote(config_home), quote(runtime_dir), quote(api_socket),
+        quote(&config_home.join(app_dir_name()).join("config.toml")),
+    )).unwrap();
+    fs::set_permissions(bin.join("ssh"), fs::Permissions::from_mode(0o700)).unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let client = spawn_client_process_with_args_and_env(
+        &local_config,
+        &local_runtime,
+        &local_runtime.join("unused.sock"),
+        &["--remote", "pointer-fixture"],
+        &[
+            ("PATH", &path),
+            ("HERDR_LOG", "error,herdr_link_hover=debug"),
+        ],
+    );
+    let output = spawn_pty_drain(client._master.as_ref().unwrap().try_clone_reader().unwrap());
+    if let Some(flags) = keyboard_flags {
+        assert!(
+            wait_until(Duration::from_secs(15), Duration::from_millis(1), || {
+                read_output(&output).contains("\x1b[?u")
+            }),
+            "client must query host flags"
+        );
+        assert!(read_output(&output).contains("\x1b[>31u"));
+        let fd = client._master.as_ref().unwrap().as_raw_fd().unwrap();
+        // The client owns this FD for the entire fixture; close only our duplicate.
+        let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+        let mut reply = fs::File::from(borrowed.try_clone_to_owned().unwrap());
+        reply
+            .write_all(format!("\x1b[?{flags}u\x1b[?1;2c").as_bytes())
+            .unwrap();
+        assert!(
+            wait_until(Duration::from_secs(5), Duration::from_millis(10), || {
+                let out = read_output(&output);
+                if flags & 31 == 31 {
+                    out.matches("\x1b[>31u").count() >= 2
+                } else {
+                    out.rfind("\x1b[>7u") > out.rfind("\x1b[>31u")
+                }
+            }),
+            "client must select keyboard mode from confirmed flags"
+        );
+    }
+    assert!(
+        wait_until(Duration::from_secs(15), Duration::from_millis(30), || {
+            read_output(&output).contains("\x1b[?1003h")
+        }),
+        "remote client must initialize: {:?}",
+        read_output(&output)
+    );
+    (server, client, output)
 }
 
 fn sidebar_row_click(screen: &str, label: &str) -> Vec<u8> {
